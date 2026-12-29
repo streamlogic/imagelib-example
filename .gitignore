@@ -1,0 +1,6 @@
+node_modules/
+build/
+dist/
+rtl/
+tsconfig._sim_.json
+*.tsbuildinfo

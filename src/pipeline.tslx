@@ -1,0 +1,40 @@
+import { IPort, OPort, signal } from "@streamlogic/jackrabbit/core";
+import { GrayPxl, RgbPxl, rgb as rgbPxl } from "@streamlogic/imagelib/pixel";
+import { MipiCamera, MipiOut, PixelBuf } from "@streamlogic/imagelib/image";
+import { DemosaicBilinear } from "@streamlogic/imagelib/conversions";
+import { HueFilter } from "@streamlogic/imagelib/filters";
+import { ApplyMask, ForkImg } from "@streamlogic/imagelib/composition";
+
+// Create a system module with configurable resolution that can be used for testing with
+// small images and synthesis of the full-resolution pipeline.
+
+@module('logic')
+export function Demo<const Width extends number, const Height extends number>(width: Width, height: Height) {
+  return function (
+    vsync: IPort<bit>, hsync: IPort<bit>, de: IPort<bit>, pixel: IPort<GrayPxl>,
+    disp_de: OPort<bit>, disp_last: OPort<bit>, disp_pixel: OPort<RgbPxl>
+  ) {
+    const black = rgbPxl(0, 0, 0);
+    const en = signal<bit>(1);
+
+    const source = MipiCamera(width, height, 8)(vsync, hsync, de, pixel, en);
+
+    const rgb = DemosaicBilinear('bggr')(source);
+    const [rgb1, rgb2] = ForkImg(2)(rgb);
+    const blue = HueFilter(240, 25)(rgb1);
+    const delayed = PixelBuf(32)(rgb2);
+    const masked = ApplyMask(black)(delayed, blue);
+
+    MipiOut(masked, disp_last, disp_de, disp_pixel);
+  }
+}
+
+// Top-level module for the demo pipeline with full resolution.
+
+@module('logic')
+function top(
+  vsync: IPort<bit>, hsync: IPort<bit>, de: IPort<bit>, pixel: IPort<GrayPxl>,
+  disp_de: OPort<bit>, disp_last: OPort<bit>, disp_pixel: OPort<RgbPxl>
+) {
+  Demo(1920, 1080)(vsync, hsync, de, pixel, disp_de, disp_last, disp_pixel);
+}
