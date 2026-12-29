@@ -1,0 +1,164 @@
+import { IPort, OPort, signal, sleep, monitor, simulate, endsim, vec } from "@streamlogic/jackrabbit/core";
+import { GrayPxl, RgbPxl } from "@streamlogic/imagelib/pixel";
+import { Demo } from "../src/pipeline";
+
+// Sends two small frames through the pipeline, as a camera does, and compares every pixel of the
+// output with a model of the pipeline in plain JavaScript. The image has a blue, a red, a green
+// and a gray band, which are at other places in the second frame.
+const WIDTH = 32;
+const HEIGHT = 16;
+const SIZE = WIDTH * HEIGHT;
+const FRAMES = 2;
+const BANDS = [[30, 40, 200], [200, 40, 30], [40, 180, 50], [120, 120, 120]];
+const BAND_WIDTH = WIDTH / BANDS.length;
+const ROW_BLANK = 8;
+const FRAME_BLANK = 32;
+// The time to wait for the output. In Node, the HLS modules take about 3 cycles per pixel, instead of
+// 1 in hardware. Until they catch up, the pixels wait in the FIFO of MipiCamera, which holds 8192.
+const TIMEOUT = FRAMES * (HEIGHT * (WIDTH + ROW_BLANK) + FRAME_BLANK) + 4 * FRAMES * SIZE;
+
+// The parameters of the pipeline: change them along with src/pipeline.tslx.
+const CFA = 'bggr';
+const HUE = 256; // in 1/384ths of a turn
+const HUE_TOLERANCE = 25;
+const MIN_DELTA = 30; // HueFilter's default
+
+// The color of the scene at (x, y), with some texture.
+function sceneAt(frame: number, x: number, y: number): number[] {
+  const band = BANDS[(Math.floor(x / BAND_WIDTH) + frame) % BANDS.length];
+  return band.map(c => c + (x * 7 + y * 13) % 32);
+}
+
+// The color a raw pixel is taken with: the letters of CFA are the top-left 2x2 pixels, row by row.
+function channelAt(x: number, y: number): number {
+  return 'rgb'.indexOf(CFA[(y & 1) * 2 + (x & 1)]);
+}
+
+// The raw pixel at (x, y). Outside of the image, the pixels mirror those inside.
+function rawAt(frame: number, x: number, y: number): number {
+  const mirror = (v: number, size: number) => v < 0 ? -v : v >= size ? 2 * (size - 1) - v : v;
+  const mx = mirror(x, WIDTH);
+  const my = mirror(y, HEIGHT);
+  return sceneAt(frame, mx, my)[channelAt(mx, my)];
+}
+
+// Bilinear demosaic: the color a pixel was taken with is kept, and each of the other two is the
+// average of the neighbors of that color, rounded down.
+function demosaicAt(frame: number, x: number, y: number): number[] {
+  return [0, 1, 2].map(channel => {
+    if (channelAt(x, y) == channel) {
+      return rawAt(frame, x, y);
+    }
+    var sum = 0;
+    var count = 0;
+    for (var j = y - 1; j <= y + 1; j++) {
+      for (var i = x - 1; i <= x + 1; i++) {
+        if (channelAt(i, j) == channel) {
+          sum += rawAt(frame, i, j);
+          count += 1;
+        }
+      }
+    }
+    return Math.floor(sum / count);
+  });
+}
+
+// Whether HueFilter selects a pixel.
+function selected(r: number, g: number, b: number): boolean {
+  const max = Math.max(r, g, b);
+  const delta = max - Math.min(r, g, b);
+  if (delta < MIN_DELTA) {
+    return false;
+  }
+  const hue = max == r ? 64 * (g - b) / delta : max == g ? 128 + 64 * (b - r) / delta : 256 + 64 * (r - g) / delta;
+  const distance = Math.abs(hue - HUE) % 384;
+  return Math.min(distance, 384 - distance) <= HUE_TOLERANCE;
+}
+
+function expectedAt(frame: number, x: number, y: number): number[] {
+  const [r, g, b] = demosaicAt(frame, x, y);
+  return selected(r, g, b) ? [r, g, b] : [0, 0, 0];
+}
+
+// Drives the signals of the camera.
+@module('test')
+function Camera(vsync: OPort<bit>, hsync: OPort<bit>, de: OPort<bit>, pixel: OPort<GrayPxl>) {
+  vsync.force(1);
+  hsync.force(0);
+  de.force(0);
+  pixel.force(vec(uint8(0)));
+  sleep(4);
+  // The capture starts at the first falling edge of vsync.
+  vsync.force(0);
+  sleep(4);
+  for (var f = 0; f < FRAMES; f++) {
+    vsync.force(1);
+    sleep(4);
+    for (var y = 0; y < HEIGHT; y++) {
+      hsync.force(1);
+      de.force(1);
+      for (var x = 0; x < WIDTH; x++) {
+        pixel.force(vec(uint8(rawAt(f, x, y))));
+        sleep(1);
+      }
+      hsync.force(0);
+      de.force(0);
+      sleep(ROW_BLANK);
+    }
+    vsync.force(0);
+    sleep(FRAME_BLANK);
+  }
+}
+
+// Checks the output of the pipeline, and ends the simulation.
+@module('test')
+function Display(de: IPort<bit>, last: IPort<bit>, pixel: IPort<RgbPxl>) {
+  var received = 0;
+  var kept = 0;
+  var errors = 0;
+  monitor.capture([de, last, pixel], (d, l, p) => {
+    if (d) {
+      const frame = Math.floor(received / SIZE);
+      const k = received % SIZE;
+      const x = k % WIDTH;
+      const y = Math.floor(k / WIDTH);
+      const got = [Number(p[0]), Number(p[1]), Number(p[2])];
+      const expected = expectedAt(frame, x, y);
+      const expectedLast = k == SIZE - 1 ? 1 : 0;
+      // Written so that a channel without a value (NaN) is an error.
+      if (!got.every((c, i) => c == expected[i]) || Number(l) != expectedLast) {
+        if (errors < 5) {
+          console.log(`ERROR: frame ${frame}, (${x}, ${y}): expected ${expected}, last ${expectedLast}, got ${got}, last ${l}`);
+        }
+        errors += 1;
+      }
+      kept += got.some(c => c != 0) ? 1 : 0;
+      received += 1;
+    }
+  });
+
+  sleep(TIMEOUT);
+  const total = FRAMES * SIZE;
+  console.log(`received ${received} of ${total} pixels, ${kept} of them blue, ${errors} errors`);
+  const ok = received == total && errors == 0 && kept > 0 && kept < total;
+  console.log(ok ? 'PASS' : 'FAIL');
+  process.exitCode = ok ? 0 : 1;
+  endsim();
+}
+
+@module('test')
+function test_pipeline() {
+  var vsync = signal<bit>();
+  var hsync = signal<bit>();
+  var de = signal<bit>();
+  var pixel = signal<GrayPxl>();
+  var disp_de = signal<bit>();
+  var disp_last = signal<bit>();
+  var disp_pixel = signal<RgbPxl>();
+  Camera(vsync, hsync, de, pixel);
+  Demo(WIDTH, HEIGHT)(vsync, hsync, de, pixel, disp_de, disp_last, disp_pixel);
+  Display(disp_de, disp_last, disp_pixel);
+}
+
+test_pipeline();
+simulate(-1);

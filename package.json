@@ -2,10 +2,15 @@
   "name": "@streamlogic/imagelib-example",
   "description": "Imagelib example",
   "scripts": {
-    "synth": "jrb-synth -p . -o rtl"
+    "synth": "jrb-synth -p . -o rtl",
+    "test": "jrb-sim -p . tests/pipeline_test.tslx",
+    "test:cosim": "jrb-sim -p . --cosim tests/pipeline_test.tslx",
+    "image": "jrb-sim -p . tests/image_test.tslx",
+    "image:cosim": "jrb-sim -p . --cosim tests/image_test.tslx"
   },
   "devDependencies": {
-    "@types/node": "^25.0.3"
+    "@types/node": "^25.0.3",
+    "sharp": "^0.35.6"
   },
   "dependencies": {
     "@streamlogic/imagelib": "^0.1.0-beta.1",

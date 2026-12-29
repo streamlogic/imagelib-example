@@ -1,0 +1,102 @@
+import { IPort, OPort, signal, sleep, monitor, simulate, endsim, vec } from "@streamlogic/jackrabbit/core";
+import { GrayPxl, RgbPxl } from "@streamlogic/imagelib/pixel";
+import { Demo } from "../src/pipeline";
+import sharp from "sharp";
+
+// Runs images/input.png through the pipeline and saves the result as images/output.png. The input
+// is an RGB image: the test keeps one color of each pixel, as the Bayer sensor of a camera does.
+const INPUT = 'images/input.png';
+const OUTPUT = 'images/output.png';
+// The size of the input. The size of the pipeline is set at synthesis, so it can't be read from the file.
+const WIDTH = 160;
+const HEIGHT = 120;
+const SIZE = WIDTH * HEIGHT;
+// The Bayer pattern of the pipeline: change it along with src/pipeline.tslx.
+const CFA = 'bggr';
+// In Node, the HLS modules take 3 cycles per pixel, instead of 1 in hardware. With this time
+// between the rows, they keep up with the camera, and no pixel is lost.
+const ROW_BLANK = 2 * WIDTH + 16;
+
+// The RGB bytes of the input.
+async function readInput(): Promise<Buffer> {
+  const { data, info } = await sharp(INPUT).removeAlpha().toColourspace('srgb').raw().toBuffer({ resolveWithObject: true });
+  if (info.width != WIDTH || info.height != HEIGHT) {
+    throw new Error(`${INPUT} is ${info.width}x${info.height}: set WIDTH and HEIGHT in tests/image_test.tslx`);
+  }
+  return data;
+}
+
+// Sends the input as the signals of a camera.
+@module('test')
+async function Camera(vsync: OPort<bit>, hsync: OPort<bit>, de: OPort<bit>, pixel: OPort<GrayPxl>) {
+  vsync.force(1);
+  hsync.force(0);
+  de.force(0);
+  pixel.force(vec(uint8(0)));
+  const data = await readInput();
+  sleep(4);
+  // The capture starts at the first falling edge of vsync.
+  vsync.force(0);
+  sleep(4);
+  vsync.force(1);
+  sleep(4);
+  for (var y = 0; y < HEIGHT; y++) {
+    hsync.force(1);
+    de.force(1);
+    for (var x = 0; x < WIDTH; x++) {
+      const channel = 'rgb'.indexOf(CFA[(y & 1) * 2 + (x & 1)]);
+      pixel.force(vec(uint8(data[(y * WIDTH + x) * 3 + channel])));
+      sleep(1);
+    }
+    hsync.force(0);
+    de.force(0);
+    sleep(ROW_BLANK);
+  }
+  vsync.force(0);
+
+  // The display ends the simulation at the last pixel, which should come before this.
+  sleep(4 * WIDTH + 1000);
+  console.log('FAIL: the output is incomplete');
+  process.exitCode = 1;
+  endsim();
+}
+
+// Saves the output of the pipeline.
+@module('test')
+function Display(de: IPort<bit>, last: IPort<bit>, pixel: IPort<RgbPxl>) {
+  const data: number[] = [];
+  monitor.capture([de, last, pixel], (d, l, p) => {
+    if (d) {
+      data.push(Number(p[0]), Number(p[1]), Number(p[2]));
+    }
+    if (d && l) {
+      endsim();
+      if (data.length != 3 * SIZE) {
+        console.log(`FAIL: received ${data.length / 3} of ${SIZE} pixels`);
+        process.exitCode = 1;
+        return;
+      }
+      sharp(Uint8Array.from(data), { raw: { width: WIDTH, height: HEIGHT, channels: 3 } })
+        .png()
+        .toFile(OUTPUT)
+        .then(() => console.log(`saved ${OUTPUT}`));
+    }
+  });
+}
+
+@module('test')
+function test_image() {
+  var vsync = signal<bit>();
+  var hsync = signal<bit>();
+  var de = signal<bit>();
+  var pixel = signal<GrayPxl>();
+  var disp_de = signal<bit>();
+  var disp_last = signal<bit>();
+  var disp_pixel = signal<RgbPxl>();
+  Camera(vsync, hsync, de, pixel);
+  Demo(WIDTH, HEIGHT)(vsync, hsync, de, pixel, disp_de, disp_last, disp_pixel);
+  Display(disp_de, disp_last, disp_pixel);
+}
+
+test_image();
+simulate(-1);
